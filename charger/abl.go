@@ -46,6 +46,7 @@ const (
 	ablRegEnabled     = 0x0F
 	ablRegAmpsConfig  = 0x14
 	ablRegStatusLong  = 0x2E
+	ablRegPhases      = 0x36 // virtual register answered by an external phase switch (ESP32 bridge)
 
 	ablAmpsDisabled uint16 = 0x03E8
 
@@ -130,6 +131,17 @@ func NewABLeMH(ctx context.Context, settings modbus.Settings) (api.Charger, erro
 		log.DEBUG.Printf("system flags: %v", err)
 	} else if flags&(ablB1B2Disabled|ablB1B2DisabledPowerCycle) != 0 {
 		log.WARN.Printf("charging release by group master required (system flags: %04x), set operating mode to 'Standalone eMH' using the ABL Configuration Software", flags)
+	}
+
+	// An external phase switch answers the virtual register with 1 or 3. The box itself does not
+	// answer it, so read it only once: the box is awake after the reads above, and a second read
+	// would double the startup delay for every eMH without a switch.
+	if b, err := wb.conn.ReadHoldingRegisters(ablRegPhases, 1); err == nil {
+		if phases := binary.BigEndian.Uint16(b); phases == 1 || phases == 3 {
+			log.DEBUG.Println("detected phase switch")
+			implement.Has(wb, implement.PhaseSwitcher(wb.phases1p3p))
+			implement.Has(wb, implement.PhaseGetter(wb.getPhases))
+		}
 	}
 
 	return wb, nil
@@ -278,6 +290,27 @@ func (wb *ABLeMH) Diagnose() {
 	} else {
 		fmt.Printf("System flags: %04x (B1->B2 disabled: %t, after power-cycle: %t)\n", flags,
 			flags&ablB1B2Disabled != 0, flags&ablB1B2DisabledPowerCycle != 0)
+	}
+}
+
+// phases1p3p implements the api.PhaseSwitcher interface
+func (wb *ABLeMH) phases1p3p(phases int) error {
+	return wb.set(ablRegPhases, uint16(phases))
+}
+
+// getPhases implements the api.PhaseGetter interface
+func (wb *ABLeMH) getPhases() (int, error) {
+	b, err := wb.get(ablRegPhases, 1)
+	if err != nil {
+		return 0, err
+	}
+
+	// the switch reports its phase setpoint, which it enforces against contactor feedback
+	switch phases := binary.BigEndian.Uint16(b); phases {
+	case 1, 3:
+		return int(phases), nil
+	default:
+		return 0, api.ErrNotAvailable
 	}
 }
 
